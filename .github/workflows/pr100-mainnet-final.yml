@@ -52,7 +52,7 @@ jobs:
           from pathlib import Path
 
           manifest_url = (
-              "https://nightfallcoin.org/chain/bootstrap.json"
+              "https://github.com/Instinctes/nightfall/releases/download/chain-bootstrap/nightfall-chain-547630-2026-11-20.json"
           )
 
           release_base = (
@@ -68,7 +68,20 @@ jobs:
           if len(raw) > 65536:
               raise SystemExit("Oversized manifest")
 
+          if hashlib.sha256(raw).hexdigest() != "50ed7844d5a08430b90c27c8b091c7d7e327dacfb99429f1676eb709e94a834b":
+              raise SystemExit("Manifest checksum mismatch")
+
           m = json.loads(raw)
+
+          if (
+              m["archive"] != "nightfall-chain-547630-2026-11-20.bin"
+              or m["archive_bytes"] != 812941400
+              or m["height"] != 547630
+              or m["blocks_bin_sha256"].lower() != "c9929f38195ca7d272049d52e43005e4e25f7b6f062c6b34735ca08814828f29"
+          ):
+              raise SystemExit("Release identity mismatch")
+
+          print("PINNED RELEASE MANIFEST: PASS")
 
           if m["network"] != "mainnet":
               raise SystemExit("Wrong network")
