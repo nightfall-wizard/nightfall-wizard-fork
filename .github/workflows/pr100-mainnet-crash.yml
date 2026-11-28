@@ -1,0 +1,424 @@
+name: PR100 Real Mainnet Crash Recovery
+
+on:
+  push:
+    branches:
+      - "validation/pr100-mainnet-20261128-194154-c27e45"
+    paths:
+      - ".github/workflows/pr100-mainnet-crash.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  mainnet-crash-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      NIGHTFALL_PEERS_URL: "off"
+
+    steps:
+      - name: Checkout exact PR100 source
+        uses: actions/checkout@v4
+        with:
+          ref: "426afc4ed79168dc5b95266104cf54c22669c6c6"
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify source identity
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "426afc4ed79168dc5b95266104cf54c22669c6c6"
+          git rev-parse HEAD
+          rustc -vV
+
+      - name: Acquire official public Mainnet archive
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYTHON'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import urllib.request
+          from pathlib import Path
+
+          manifest_url = (
+              "https://github.com/Instinctes/nightfall/releases/download/chain-bootstrap/nightfall-chain-547630-2026-11-20.json"
+          )
+
+          release_base = (
+              "https://github.com/Instinctes/nightfall/"
+              "releases/download/chain-bootstrap/"
+          )
+
+          with urllib.request.urlopen(
+              manifest_url, timeout=60
+          ) as response:
+              raw = response.read(65537)
+
+          if len(raw) > 65536:
+              raise SystemExit("Oversized manifest")
+
+          if hashlib.sha256(raw).hexdigest() != "50ed7844d5a08430b90c27c8b091c7d7e327dacfb99429f1676eb709e94a834b":
+              raise SystemExit("Manifest checksum mismatch")
+
+          m = json.loads(raw)
+
+          if (
+              m["archive"] != "nightfall-chain-547630-2026-11-20.bin"
+              or m["archive_bytes"] != 812941400
+              or m["height"] != 547630
+              or m["blocks_bin_sha256"].lower() != "c9929f38195ca7d272049d52e43005e4e25f7b6f062c6b34735ca08814828f29"
+          ):
+              raise SystemExit("Release identity mismatch")
+
+          print("PINNED RELEASE MANIFEST: PASS")
+
+          if m["network"] != "mainnet":
+              raise SystemExit("Wrong network")
+
+          filename = m["archive"]
+
+          if not re.fullmatch(
+              r"nightfall-chain-[0-9-]{1,40}\.bin",
+              filename
+          ):
+              raise SystemExit("Unsafe archive filename")
+
+          expected = m["blocks_bin_sha256"].lower()
+          size = m["archive_bytes"]
+          height = m["height"]
+
+          if not re.fullmatch(r"[a-f0-9]{64}", expected):
+              raise SystemExit("Invalid checksum")
+
+          if type(height) is not int or height <= 505001:
+              raise SystemExit("Archive height insufficient")
+
+          if type(size) is not int or not (
+              1024 <= size <= 64 * 1024**3
+          ):
+              raise SystemExit("Invalid archive size")
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          fixture = root / "pr100-public-archive"
+          fixture.mkdir()
+
+          free = shutil.disk_usage(root).free
+
+          mem = 0
+          for line in Path("/proc/meminfo").read_text().splitlines():
+              if line.startswith("MemAvailable:"):
+                  mem = int(line.split()[1]) * 1024
+                  break
+
+          gib = 1024**3
+          required_disk = 10 * gib + 3 * size
+
+          print("Available RAM:", mem)
+          print("Free disk:", free)
+          print("Required disk:", required_disk)
+
+          if mem < 6 * gib:
+              raise SystemExit("BLOCKED: insufficient runner RAM")
+
+          if free < required_disk:
+              raise SystemExit("BLOCKED: insufficient runner disk")
+
+          target = fixture / "blocks.bin"
+          digest = hashlib.sha256()
+          count = 0
+
+          with urllib.request.urlopen(
+              release_base + filename,
+              timeout=120
+          ) as response, target.open("xb") as out:
+
+              while True:
+                  chunk = response.read(1024 * 1024)
+
+                  if not chunk:
+                      break
+
+                  count += len(chunk)
+
+                  if count > size:
+                      raise SystemExit("Archive exceeds manifest size")
+
+                  digest.update(chunk)
+                  out.write(chunk)
+
+          if count != size:
+              raise SystemExit("Archive size mismatch")
+
+          if digest.hexdigest() != expected:
+              raise SystemExit("Archive SHA256 mismatch")
+
+          print("OFFICIAL ARCHIVE SHA256: PASS")
+          print("Archive:", filename)
+          print("Manifest block count:", height)
+          print("Archive bytes:", count)
+          print("SHA256:", expected)
+
+          with open(os.environ["GITHUB_ENV"], "a") as out:
+              out.write(
+                  f"NF_PR100_ARCHIVE_COPY={fixture}\n"
+              )
+              out.write(
+                  f"EXPECTED_ARCHIVE_SHA={expected}\n"
+              )
+              out.write(
+                  f"EXPECTED_BLOCK_COUNT={height}\n"
+              )
+          PYTHON
+
+
+      - name: Execute isolated real Mainnet crash rehearsal
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test "$(git rev-parse HEAD)" = "426afc4ed79168dc5b95266104cf54c22669c6c6"
+
+          TEST=crates/nightfall-storage/tests/pr100_crash_rehearsal.rs
+
+          test ! -e "$TEST"
+
+          cat > "$TEST" <<'RUST'
+          use nightfall_storage::{
+              ChainStore, CHECKPOINT_IMPORT_JOURNAL
+          };
+          use nightfall_types::{
+              checkpoint_at, highest_checkpoint_height, NetworkId
+          };
+          use std::fs;
+          use std::io::Read;
+          use std::path::{Path, PathBuf};
+          use std::process::Command;
+          use std::thread;
+          use std::time::{Duration, Instant};
+
+          fn fingerprint(dir: &Path) -> Vec<(String, String)> {
+              let mut result = Vec::new();
+
+              for entry in fs::read_dir(dir).unwrap() {
+                  let entry = entry.unwrap();
+                  assert!(entry.file_type().unwrap().is_file());
+
+                  let mut file = fs::File::open(entry.path()).unwrap();
+                  let mut hasher = blake3::Hasher::new();
+                  let mut buf = vec![0u8; 1024 * 1024];
+
+                  loop {
+                      let count = file.read(&mut buf).unwrap();
+                      if count == 0 {
+                          break;
+                      }
+                      hasher.update(&buf[..count]);
+                  }
+
+                  result.push((
+                      entry.file_name().to_string_lossy().into_owned(),
+                      hasher.finalize().to_hex().to_string(),
+                  ));
+              }
+
+              result.sort();
+              result
+          }
+
+          #[test]
+          fn real_mainnet_interruption() {
+              if let Some(root) = std::env::var_os("PR100_CRASH_CHILD") {
+                  let root = PathBuf::from(root);
+
+                  ChainStore::new(root.join("interrupted"))
+                      .import_checkpoint_snapshot(
+                          &root.join("snapshot.bin"),
+                          NetworkId::Mainnet,
+                      )
+                      .unwrap();
+
+                  return;
+              }
+
+              let archive = PathBuf::from(
+                  std::env::var_os("NF_PR100_ARCHIVE_COPY").unwrap()
+              );
+
+              let root = PathBuf::from(
+                  std::env::var_os("RUNNER_TEMP").unwrap()
+              ).join("pr100-crash-rehearsal");
+
+              fs::create_dir(&root).unwrap();
+
+              let snapshot = root.join("snapshot.bin");
+
+              let exported = ChainStore::new(&archive)
+                  .export_checkpoint_snapshot(
+                      &snapshot, NetworkId::Mainnet
+                  )
+                  .unwrap();
+
+              assert_eq!(
+                  exported.checkpoint_height,
+                  highest_checkpoint_height()
+              );
+
+              drop(exported);
+
+              println!("REAL_SNAPSHOT_EXPORTED");
+
+              let partial = root.join("interrupted");
+
+              let journal = partial.join(CHECKPOINT_IMPORT_JOURNAL);
+              let staging = partial.join("checkpoint-wallet-v3.bin.tmp");
+
+              let mut child = Command::new(
+                  std::env::current_exe().unwrap()
+              )
+              .args([
+                  "--exact",
+                  "real_mainnet_interruption",
+                  "--nocapture"
+              ])
+              .env("PR100_CRASH_CHILD", &root)
+              .spawn()
+              .unwrap();
+
+              let start = Instant::now();
+
+              let killed = loop {
+                  if child.try_wait().unwrap().is_some() {
+                      break false;
+                  }
+
+                  if journal.is_file() && staging.is_file() {
+                      let sent = child.kill().is_ok();
+                      let status = child.wait().unwrap();
+
+                      #[cfg(unix)]
+                      {
+                          use std::os::unix::process::ExitStatusExt;
+                          break sent && status.signal() == Some(9);
+                      }
+
+                      #[cfg(not(unix))]
+                      {
+                          break sent && !status.success();
+                      }
+                  }
+
+                  if start.elapsed() > Duration::from_secs(900) {
+                      let _ = child.kill();
+                      let _ = child.wait();
+                      break false;
+                  }
+
+                  thread::sleep(Duration::from_millis(1));
+              };
+
+              assert!(killed, "No confirmed process interruption");
+              assert!(journal.is_file(), "Import journal missing");
+
+              println!("REAL_IMPORT_PROCESS_KILLED");
+
+              let before = fingerprint(&partial);
+              let store = ChainStore::new(&partial);
+
+              let err = store
+                  .load_or_new(NetworkId::Mainnet)
+                  .unwrap_err()
+                  .to_string();
+
+              assert!(err.contains("interrupted checkpoint import"));
+
+              println!("PARTIAL_CHAIN_RESTART_REFUSED");
+
+              let err = store
+                  .verified_checkpoint_wallet_outputs(NetworkId::Mainnet)
+                  .unwrap_err()
+                  .to_string();
+
+              assert!(err.contains("interrupted checkpoint import"));
+
+              println!("PARTIAL_WALLET_SCAN_REFUSED");
+
+              assert_eq!(before, fingerprint(&partial));
+
+              println!("PARTIAL_FILES_UNCHANGED");
+
+              let clean = ChainStore::new(root.join("clean"));
+
+              let restored = clean.import_checkpoint_snapshot(
+                  &snapshot,
+                  NetworkId::Mainnet
+              ).unwrap();
+
+              let checkpoint = highest_checkpoint_height();
+
+              assert_eq!(
+                  restored.tip_hash().to_hex(),
+                  checkpoint_at(checkpoint).unwrap()
+              );
+
+              drop(restored);
+
+              let restarted = clean
+                  .load_or_new(NetworkId::Mainnet)
+                  .unwrap();
+
+              assert_eq!(
+                  restarted.tip_hash().to_hex(),
+                  checkpoint_at(checkpoint).unwrap()
+              );
+
+              restarted.verify_supply().unwrap();
+
+              println!("CLEAN_IMPORT_AND_RESTART_PASS");
+              println!("PR100_REAL_CRASH_RECOVERY_PASS");
+          }
+          RUST
+
+          cargo test --locked --release \
+            -p nightfall-storage \
+            --test pr100_crash_rehearsal \
+            -- --nocapture \
+            2>&1 | tee "$RUNNER_TEMP/crash-recovery.log"
+
+          for marker in \
+            REAL_SNAPSHOT_EXPORTED \
+            REAL_IMPORT_PROCESS_KILLED \
+            PARTIAL_CHAIN_RESTART_REFUSED \
+            PARTIAL_WALLET_SCAN_REFUSED \
+            PARTIAL_FILES_UNCHANGED \
+            CLEAN_IMPORT_AND_RESTART_PASS \
+            PR100_REAL_CRASH_RECOVERY_PASS
+          do
+            grep -Fx "$marker" "$RUNNER_TEMP/crash-recovery.log"
+          done
+
+          printf '%s  %s\n' \
+            "$EXPECTED_ARCHIVE_SHA" \
+            "$NF_PR100_ARCHIVE_COPY/blocks.bin" \
+            | sha256sum --check
+
+          git diff --exit-code
+
+      - name: Preserve crash recovery evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr100-real-crash-recovery
+          path: ${{ runner.temp }}/crash-recovery.log
+          if-no-files-found: warn
+          retention-days: 30
