@@ -1,0 +1,308 @@
+name: PR100 Mainnet Evidence
+
+on:
+  push:
+    branches:
+      - 'validation/pr100-review-*'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  mainnet-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout exact review candidate
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust and inspect resources
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+          mkdir -p "$RUNNER_TEMP/pr100-evidence"
+
+          {
+            echo "Candidate source commit:"
+            git rev-parse HEAD^
+            echo "Validation commit:"
+            git rev-parse HEAD
+            echo "Rust:"
+            rustc --version
+            echo "CPU:"
+            lscpu
+            echo "Memory:"
+            free -h
+            echo "Disk:"
+            df -h
+          } | tee "$RUNNER_TEMP/pr100-evidence/environment.log"
+
+      - name: Storage tests and genuine Linux ENOSPC
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          OUT="$RUNNER_TEMP/pr100-evidence"
+
+          test -c /dev/full
+          test -w /dev/full
+
+          cargo test --locked --release \
+            -p nightfall-storage \
+            --lib --tests \
+            2>&1 | tee "$OUT/storage-tests.log"
+
+          cargo test --locked --release \
+            -p nightfall-storage \
+            --test pr100_write_failure_recovery \
+            -- \
+            --ignored \
+            --exact pr100_pruned_save_rejects_enospc \
+            --nocapture \
+            2>&1 | tee "$OUT/linux-enospc.log"
+
+          grep -q '1 passed; 0 failed' \
+            "$OUT/linux-enospc.log"
+
+          echo "LINUX_ENOSPC_PASS" \
+            | tee "$OUT/linux-enospc-status.txt"
+
+      - name: Acquire and verify official Mainnet archive
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          ARCHIVE="$RUNNER_TEMP/nf-archive"
+          mkdir -p "$ARCHIVE"
+
+          NAME="nightfall-chain-588887-2026-11-27.bin"
+
+          URL="https://github.com/Instinctes/nightfall/releases/download/chain-bootstrap/$NAME"
+
+          SHA="2eba298de879a1c62015ee9758af6fbdc1d8f63e43ca5c1878d077438a4ee5ce"
+
+          curl -fL \
+            --retry 5 \
+            --max-filesize 878082977 \
+            "$URL" \
+            -o "$ARCHIVE/blocks.bin.part"
+
+          test "$(stat -c %s "$ARCHIVE/blocks.bin.part")" \
+            = 878082977
+
+          printf '%s  %s\n' \
+            "$SHA" "$ARCHIVE/blocks.bin.part" \
+            | sha256sum --check
+
+          mv "$ARCHIVE/blocks.bin.part" \
+             "$ARCHIVE/blocks.bin"
+
+          echo "NF_PR100_ARCHIVE_COPY=$ARCHIVE" \
+            >> "$GITHUB_ENV"
+
+          echo "MAINNET_ARCHIVE_SHA256_PASS" \
+            | tee "$RUNNER_TEMP/pr100-evidence/archive-status.txt"
+
+      - name: Before and after Mainnet persistence measurements
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          OUT="$RUNNER_TEMP/pr100-evidence"
+
+          BASE="$RUNNER_TEMP/nightfall-baseline"
+
+          BENCH="crates/nightfall-storage/tests/pr100_persist_benchmark.rs"
+
+          git worktree add \
+            --detach "$BASE" cafef5f
+
+          git -C "$BASE" rev-parse HEAD \
+            > "$OUT/baseline-commit.txt"
+
+          cp "$BENCH" "$BASE/$BENCH"
+
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/nf-cargo"
+
+          (
+            cd "$BASE"
+
+            cargo test --locked --release \
+              -p nightfall-storage \
+              --test pr100_persist_benchmark \
+              -- \
+              --ignored \
+              --exact pruned_mainnet_persist_benchmark \
+              --nocapture
+
+          ) 2>&1 | tee "$OUT/benchmark-before.log"
+
+          cargo test --locked --release \
+            -p nightfall-storage \
+            --test pr100_persist_benchmark \
+            -- \
+            --ignored \
+            --exact pruned_mainnet_persist_benchmark \
+            --nocapture \
+            2>&1 | tee "$OUT/benchmark-after.log"
+
+          grep 'PERSIST_RESULT' \
+            "$OUT/benchmark-before.log"
+
+          grep 'PERSIST_RESULT' \
+            "$OUT/benchmark-after.log"
+
+          grep -q '1 passed; 0 failed' \
+            "$OUT/benchmark-before.log"
+
+          grep -q '1 passed; 0 failed' \
+            "$OUT/benchmark-after.log"
+
+      - name: Real Mainnet interrupted import with ENOSPC
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          OUT="$RUNNER_TEMP/pr100-evidence"
+
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/nf-cargo"
+
+          cargo test --locked --release \
+            -p nightfall-storage \
+            --test pr100_write_failure_recovery \
+            -- \
+            --ignored \
+            --exact pr100_real_import_enospc_refuses_restart \
+            --nocapture \
+            2>&1 | tee "$OUT/mainnet-enospc.log"
+
+          grep -q 'PR100_REAL_ENOSPC_RECOVERY_PASS' \
+            "$OUT/mainnet-enospc.log"
+
+          grep -q '1 passed; 0 failed' \
+            "$OUT/mainnet-enospc.log"
+
+          echo "MAINNET_ENOSPC_PASS" \
+            | tee "$OUT/mainnet-enospc-status.txt"
+
+          SHA="2eba298de879a1c62015ee9758af6fbdc1d8f63e43ca5c1878d077438a4ee5ce"
+
+          printf '%s  %s\n' \
+            "$SHA" "$NF_PR100_ARCHIVE_COPY/blocks.bin" \
+            | sha256sum --check
+
+      - name: Generate measured evidence
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          python3 <<'PY'
+          import os
+          import pathlib
+          import re
+          import math
+
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          root = root / "pr100-evidence"
+
+          def read(name):
+              text = (root / name).read_text()
+
+              found = re.findall(
+                  r"PERSIST_RESULT samples=(\d+) headers=(\d+) utxos=(\d+) "
+                  r"mean_ms=([0-9.]+) median_ms=([0-9.]+) max_ms=([0-9.]+)",
+                  text,
+              )
+
+              assert len(found) == 1, name
+
+              data = found[0]
+
+              result = {
+                  "samples": int(data[0]),
+                  "headers": int(data[1]),
+                  "utxos": int(data[2]),
+                  "mean": float(data[3]),
+                  "median": float(data[4]),
+                  "max": float(data[5]),
+              }
+
+              assert result["samples"] == 12
+              assert result["headers"] >= 500000
+
+              assert all(
+                  math.isfinite(result[key])
+                  and result[key] > 0
+                  for key in ["mean", "median", "max"]
+              )
+
+              return result
+
+          before = read("benchmark-before.log")
+          after = read("benchmark-after.log")
+
+          for key in ["samples", "headers", "utxos"]:
+              assert before[key] == after[key], key
+
+          change = (
+              after["median"] / before["median"] - 1
+          ) * 100
+
+          lines = [
+              "PR100_MEASURED_EVIDENCE",
+              "",
+              "Archive: 588887 blocks",
+              "Samples per revision: 12",
+              f"Compact headers: {after['headers']}",
+              f"Horizon UTXOs: {after['utxos']}",
+              "",
+              "| Metric | Before PR | After PR |",
+              "|---|---:|---:|",
+              f"| Mean | {before['mean']:.3f} ms | {after['mean']:.3f} ms |",
+              f"| Median | {before['median']:.3f} ms | {after['median']:.3f} ms |",
+              f"| Maximum | {before['max']:.3f} ms | {after['max']:.3f} ms |",
+              "",
+              f"Median change: {change:+.2f}%",
+              "",
+              "Linux local ENOSPC: PASS",
+              "Mainnet import ENOSPC: PASS",
+              "Archive SHA256: PASS",
+              "",
+              "Hosted Linux measurements, not maintainer hardware.",
+              "Materiality of persistence overhead requires review.",
+              "No timer-based sealing or trust-policy change asserted.",
+          ]
+
+          report = "\n".join(lines) + "\n"
+
+          (root / "measured-evidence.md").write_text(report)
+
+          print(report)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+          ) as summary:
+              summary.write(report)
+          PY
+
+      - name: Preserve actual test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr100-termux-evidence
+          path: ${{ runner.temp }}/pr100-evidence/
+          if-no-files-found: warn
+          retention-days: 30
